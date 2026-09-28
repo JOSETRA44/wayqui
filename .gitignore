@@ -54,3 +54,8 @@ android/app/*.jks
 android/app/*.keystore
 *.jks
 *.keystore
+
+# Config de build inyectada con --dart-define-from-file (contiene claves).
+# El .example si se versiona.
+dart_define.json
+!dart_define.example.json
