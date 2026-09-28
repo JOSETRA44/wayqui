@@ -87,6 +87,10 @@ class LoansRepositoryImpl implements LoansRepository {
       _ds.getEvidenceUrl(storagePath);
 
   @override
+  Future<void> deletePaymentEvidence(String storagePath) =>
+      _ds.deletePaymentEvidence(storagePath);
+
+  @override
   Future<UserSearchResult> searchUserByPhone(String phone) =>
       _ds.searchUserByPhone(phone);
 

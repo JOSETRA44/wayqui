@@ -45,6 +45,13 @@ abstract class LoansRepository {
   /// Returns a signed URL (1 hour TTL) for viewing a stored evidence file.
   Future<String> getEvidenceUrl(String storagePath);
 
+  /// Borra un comprobante ya subido.
+  ///
+  /// Se usa para revertir la subida cuando el `register_payment` posterior
+  /// falla: sin esto el archivo quedaba huérfano en Storage para siempre,
+  /// sin ninguna transacción que lo referenciara.
+  Future<void> deletePaymentEvidence(String storagePath);
+
   // ── Search ─────────────────────────────────────────────────────
   Future<UserSearchResult> searchUserByPhone(String phone);
 

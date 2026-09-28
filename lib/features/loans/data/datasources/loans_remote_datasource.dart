@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../../../core/error/error_mapper.dart';
+import '../../../../core/error/failure.dart';
 import '../../domain/entities/loan_entity.dart';
 import '../../domain/entities/loan_transaction_entity.dart';
 import '../../domain/entities/user_search_result.dart';
@@ -18,6 +20,7 @@ abstract class LoansRemoteDataSource {
   Future<Map<String, dynamic>>        registerPayment(Map<String, dynamic> params);
   Future<String>                      uploadPaymentEvidence(String loanId, String localFilePath);
   Future<String>                      getEvidenceUrl(String storagePath);
+  Future<void>                        deletePaymentEvidence(String storagePath);
   Future<UserSearchResult>            searchUserByPhone(String phone);
   Future<void>                        confirmTransaction(String transactionId);
   Future<void>                        disputeTransaction(String transactionId, {String? reason});
@@ -33,6 +36,9 @@ class LoansRemoteDataSourceImpl implements LoansRemoteDataSource {
   const LoansRemoteDataSourceImpl(this._client);
 
   static final _uuid = const Uuid();
+
+  /// Intentos totales de subida (1 inicial + 2 reintentos).
+  static const int _maxUploadAttempts = 3;
 
   @override
   Future<List<LoanEntity>> getLoansAsCreditor(String userId) async {
@@ -98,54 +104,98 @@ class LoansRemoteDataSourceImpl implements LoansRemoteDataSource {
           .timeout(const Duration(seconds: 20));
       debugPrint('[RPC] register_payment ← success: $r');
       return Map<String, dynamic>.from(r as Map);
-    } on TimeoutException {
-      debugPrint('[RPC] register_payment ← TIMEOUT (>20s)');
-      throw Exception(
-          'El servidor tardó demasiado. Verifica tu conexión e intenta de nuevo.');
-    } on PostgrestException catch (e) {
-      debugPrint('[RPC] register_payment ← PostgrestException '
-          'code=${e.code} msg=${e.message} details=${e.details}');
-      throw Exception(_rpcErrorMessage(e));
-    } catch (e, st) {
-      debugPrint('[RPC] register_payment ← ERROR: $e\n$st');
-      throw Exception('Error al registrar el pago: $e');
+    } catch (e) {
+      final failure = mapError(e);
+      debugPrint('[RPC] register_payment <- ${failure.runtimeType}: '
+          '${failure.debugDetail ?? failure.message}');
+      throw failure;
     }
   }
 
-  /// Uploads [localFilePath] bytes to the `payment_proofs` bucket.
-  /// Storage path: `{loanId}/{uuid}.jpg`
+  /// Sube los bytes de [localFilePath] al bucket `payment_proofs`.
+  ///
+  /// Ruta: `{loanId}/{uuid}.jpg` — el primer segmento debe ser el id del
+  /// préstamo porque la política RLS de Storage compara
+  /// `storage.foldername(name)[1]` contra `loans.id`.
+  ///
+  /// Reintenta ante fallos **transitorios** de red con backoff exponencial.
+  /// No reintenta ante errores de permisos o de validación: esos no mejoran
+  /// repitiendo y sólo harían esperar al usuario 3 veces más.
   @override
   Future<String> uploadPaymentEvidence(
       String loanId, String localFilePath) async {
     final bytes = await File(localFilePath).readAsBytes();
-    final storagePath = '$loanId/${_uuid.v4()}.jpg';
-    debugPrint('[Storage] uploading ${bytes.length} bytes → '
-        'payment_proofs/$storagePath');
-    try {
-      await _client.storage
-          .from('payment_proofs')
-          .uploadBinary(
-            storagePath,
-            bytes,
-            fileOptions:
-                const FileOptions(contentType: 'image/jpeg', upsert: false),
-          )
-          .timeout(const Duration(seconds: 30));
-      debugPrint('[Storage] upload OK → $storagePath');
-      return storagePath;
-    } on TimeoutException {
-      debugPrint('[Storage] upload TIMEOUT (>30s)');
-      throw Exception(
-          'La subida del comprobante tardó demasiado. '
-          'Verifica tu conexión e intenta de nuevo.');
-    } on StorageException catch (e) {
-      debugPrint('[Storage] StorageException '
-          'statusCode=${e.statusCode} msg=${e.message} error=${e.error}');
-      throw Exception(_storageErrorMessage(e));
-    } catch (e, st) {
-      debugPrint('[Storage] ERROR: $e\n$st');
-      throw Exception('Error al subir el comprobante: $e');
+
+    Object? ultimoFallo;
+    for (var intento = 1; intento <= _maxUploadAttempts; intento++) {
+      // Ruta nueva en cada intento: si un intento anterior llegó a escribir el
+      // objeto antes de que se cortara la conexión, `upsert: false` haría
+      // fallar el reintento con "already exists".
+      final storagePath = '$loanId/${_uuid.v4()}.jpg';
+      debugPrint('[Storage] intento $intento/$_maxUploadAttempts — '
+          'subiendo ${bytes.length} bytes -> payment_proofs/$storagePath');
+
+      try {
+        await _client.storage
+            .from('payment_proofs')
+            .uploadBinary(
+              storagePath,
+              bytes,
+              fileOptions:
+                  const FileOptions(contentType: 'image/jpeg', upsert: false),
+            )
+            .timeout(const Duration(seconds: 30));
+        debugPrint('[Storage] subida OK -> $storagePath');
+        return storagePath;
+      } on StorageException catch (e) {
+        debugPrint('[Storage] StorageException '
+            'statusCode=${e.statusCode} msg=${e.message} error=${e.error}');
+        // 4xx (permisos, mime, tamaño) es determinista: abortar de inmediato.
+        if (!_esTransitorio(e)) throw mapError(e);
+        ultimoFallo = e;
+      } on TimeoutException catch (e) {
+        debugPrint('[Storage] timeout en el intento $intento (>30s)');
+        ultimoFallo = e;
+      } on SocketException catch (e) {
+        // Sin conectividad. En un APK de release sin el permiso INTERNET
+        // declarado en el manifest `main/`, todos los intentos fallan aquí.
+        debugPrint('[Storage] sin red en el intento $intento: ${e.message}');
+        ultimoFallo = e;
+      }
+
+      if (intento < _maxUploadAttempts) {
+        final espera = Duration(milliseconds: 500 * (1 << (intento - 1)));
+        debugPrint('[Storage] reintentando en ${espera.inMilliseconds} ms');
+        await Future<void>.delayed(espera);
+      }
     }
+
+    debugPrint('[Storage] agotados los $_maxUploadAttempts intentos: $ultimoFallo');
+    throw StorageFailure(
+      'No se pudo subir el comprobante tras $_maxUploadAttempts intentos. '
+      'Revisa tu conexión e intenta de nuevo.',
+      debugDetail: '$ultimoFallo',
+    );
+  }
+
+  /// Borra un comprobante. Usado para revertir una subida cuyo RPC posterior
+  /// falló; nunca debe tumbar el flujo de error que la invocó.
+  @override
+  Future<void> deletePaymentEvidence(String storagePath) async {
+    try {
+      await _client.storage.from('payment_proofs').remove([storagePath]);
+      debugPrint('[Storage] rollback: borrado $storagePath');
+    } catch (e) {
+      debugPrint('[Storage] rollback falló para $storagePath: $e');
+    }
+  }
+
+  /// Un fallo de Storage merece reintento sólo si es de servidor o de red.
+  static bool _esTransitorio(StorageException e) {
+    final code = int.tryParse(e.statusCode ?? '');
+    if (code == null) return true;      // sin código: probablemente red
+    if (code == 429) return true;       // rate limit
+    return code >= 500;                 // 5xx
   }
 
   @override
@@ -227,45 +277,5 @@ class LoansRemoteDataSourceImpl implements LoansRemoteDataSource {
       debugPrint('[EdgeFn] send-reminder ← ERROR: $e\n$st');
       rethrow;
     }
-  }
-
-  // ── Error message helpers ────────────────────────────────────────────────
-
-  static String _rpcErrorMessage(PostgrestException e) {
-    final code = e.code ?? '';
-    final msg  = e.message.toLowerCase();
-    if (code == 'PGRST301' || msg.contains('jwt')) {
-      return 'Sesión expirada. Vuelve a iniciar sesión.';
-    }
-    if (code == '42501' || msg.contains('permission') || msg.contains('rls')) {
-      return 'Sin permisos para registrar este pago.';
-    }
-    if (code == '23505' || msg.contains('unique') || msg.contains('duplicate')) {
-      return 'Este N° de operación ya fue registrado.';
-    }
-    if (msg.contains('loan') && msg.contains('active')) {
-      return 'El préstamo ya no está activo.';
-    }
-    return 'Error del servidor: ${e.message}';
-  }
-
-  static String _storageErrorMessage(StorageException e) {
-    final status = e.statusCode ?? '';
-    final msg    = e.message.toLowerCase();
-    if (status == '403' || msg.contains('permission') || msg.contains('policy')) {
-      return 'Sin permisos para subir el comprobante. '
-          'Verifica que el bucket payment_proofs tenga RLS configurado.';
-    }
-    if (status == '404' || msg.contains('not found') || msg.contains('bucket')) {
-      return 'El bucket de almacenamiento no existe. '
-          'Crea el bucket payment_proofs en Supabase Storage.';
-    }
-    if (status == '413' || msg.contains('too large') || msg.contains('size')) {
-      return 'El archivo es demasiado grande (máx. 10 MB).';
-    }
-    if (msg.contains('already exists') || msg.contains('duplicate')) {
-      return 'Ya existe un comprobante con ese nombre. Intenta de nuevo.';
-    }
-    return 'Error de almacenamiento (${e.statusCode}): ${e.message}';
   }
 }
