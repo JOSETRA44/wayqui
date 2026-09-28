@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
@@ -6,6 +7,27 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FileServiceException
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Fallo en una operación local de archivos con un mensaje ya apto para el
+/// usuario final.
+///
+/// Existe para distinguir "el dispositivo no pudo preparar el comprobante"
+/// (sin espacio, archivo ilegible) de "el servidor rechazó la subida". Antes
+/// ambos llegaban a la UI como un `Exception` genérico y era imposible saber
+/// cuál de los dos había ocurrido.
+class FileServiceException implements Exception {
+  final String message;
+  final Object? cause;
+
+  const FileServiceException(this.message, {this.cause});
+
+  @override
+  String toString() => message;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // OcrPaymentResult
@@ -47,7 +69,7 @@ class FileService {
   static const int    _targetSizeKb  = 100;   // upload budget in KB
   static const int    _minQuality    = 30;     // never go below this JPEG quality
   static const int    _initialQuality = 85;
-  static const int    _maxDimension  = 1920;   // px — cap before compression
+  static const int    _maxLongSide   = 1920;   // px — cota real del lado mayor
   static const String _localDirName  = 'payment_evidence';
 
   static final _uuid = const Uuid();
@@ -75,64 +97,105 @@ class FileService {
 
   // ── Compression ───────────────────────────────────────────────────────────
 
-  /// Compresses [source] to a JPEG file that is smaller than [_targetSizeKb].
+  /// Comprime [source] a un JPEG por debajo de [_targetSizeKb].
   ///
-  /// Strategy:
-  ///   1. Downscale if either dimension exceeds [_maxDimension].
-  ///   2. Binary-search JPEG quality between [_minQuality] and [_initialQuality]
-  ///      until the result is <100 KB or quality hits the floor.
+  /// ## Por qué no se usa `minWidth: 1920, minHeight: 1920`
   ///
-  /// Returns a new [XFile] backed by a temporary file.
-  /// The caller is responsible for deleting it after upload.
+  /// En `flutter_image_compress` esos parámetros son **mínimos**, no máximos, y
+  /// el plugin nunca amplía. Para una captura vertical típica (1080x2400) el
+  /// ancho ya es menor que 1920, así que no se reducía nada: se codificaba a
+  /// resolución completa 6-7 veces (búsqueda binaria de calidad) y aun así el
+  /// resultado superaba el presupuesto. En gama media eso es ANR u OOM.
+  ///
+  /// Aquí se leen primero las dimensiones reales con [ui.ImageDescriptor], que
+  /// parsea sólo la cabecera **sin decodificar el bitmap**, y se calculan unas
+  /// dimensiones destino que sí acotan el lado mayor a [_maxLongSide].
+  ///
+  /// La calidad baja en escalones con salida temprana (máximo 4 pasadas en vez
+  /// de 7), y sólo se conserva un buffer comprimido a la vez.
+  ///
+  /// Devuelve un [XFile] respaldado por un archivo temporal; el llamador es
+  /// responsable de borrarlo tras la subida.
   static Future<XFile> compressForUpload(XFile source) async {
     final bytes = await source.readAsBytes();
-    final tempDir = await getTemporaryDirectory();
-    final outPath = p.join(tempDir.path, '${_uuid.v4()}.jpg');
+    final originalKb = bytes.length / 1024;
 
-    int quality = _initialQuality;
+    final (targetWidth, targetHeight) = await _targetDimensions(bytes);
+
     Uint8List? compressed;
+    int usedQuality = _minQuality;
 
-    // Binary search for the highest quality that fits under the budget
-    int lo = _minQuality, hi = _initialQuality;
-    while (lo <= hi) {
-      final mid = (lo + hi) ~/ 2;
+    // Escalones descendentes: la mayoría de comprobantes caben en el primero.
+    for (final quality in const [_initialQuality, 70, 55, 40, _minQuality]) {
       final candidate = await FlutterImageCompress.compressWithList(
         bytes,
-        quality:   mid,
-        minWidth:  _maxDimension,
-        minHeight: _maxDimension,
+        quality:   quality,
+        minWidth:  targetWidth,
+        minHeight: targetHeight,
         format:    CompressFormat.jpeg,
-        keepExif:  false, // strip metadata for privacy
+        keepExif:  false, // se elimina metadata por privacidad (GPS, dispositivo)
       );
 
-      final sizeKb = candidate.length / 1024;
-      if (sizeKb <= _targetSizeKb) {
-        compressed = candidate;
-        quality    = mid;
-        lo         = mid + 1; // try higher quality
-      } else {
-        hi = mid - 1; // too big — reduce quality
-      }
+      compressed  = candidate;
+      usedQuality = quality;
+      if (candidate.length / 1024 <= _targetSizeKb) break; // salida temprana
     }
 
-    // Fallback: if even min quality is too large, accept min quality result
-    compressed ??= await FlutterImageCompress.compressWithList(
-      bytes,
-      quality:   _minQuality,
-      minWidth:  _maxDimension,
-      minHeight: _maxDimension,
-      format:    CompressFormat.jpeg,
-      keepExif:  false,
-    );
+    final outBytes = compressed!;
+    final tempDir  = await getTemporaryDirectory();
+    final outPath  = p.join(tempDir.path, '${_uuid.v4()}.jpg');
 
-    await File(outPath).writeAsBytes(compressed, flush: true);
+    try {
+      await File(outPath).writeAsBytes(outBytes, flush: true);
+    } on FileSystemException catch (e) {
+      // errno 112 en Windows / ENOSPC en Android: almacenamiento lleno.
+      // Sin este catch el fallo salía como un error opaco mucho más arriba.
+      throw FileServiceException(
+        'No se pudo guardar el comprobante: espacio insuficiente en el '
+        'dispositivo. Libera espacio e intenta de nuevo.',
+        cause: e,
+      );
+    }
 
     debugPrint(
-      '[FileService] compressed ${_kb(bytes.length)} KB → '
-      '${_kb(compressed.length)} KB (quality $quality)',
+      '[FileService] comprimido ${originalKb.toStringAsFixed(1)} KB '
+      '-> ${(outBytes.length / 1024).toStringAsFixed(1)} KB '
+      '(calidad $usedQuality, destino ${targetWidth}x$targetHeight)',
     );
 
     return XFile(outPath);
+  }
+
+  /// Dimensiones destino que acotan el lado mayor a [_maxLongSide].
+  ///
+  /// `flutter_image_compress` escala con
+  /// `factor = max(minWidth / ancho, minHeight / alto)` y nunca amplía, así que
+  /// pasarle las dimensiones ya escaladas produce exactamente ese resultado.
+  ///
+  /// [ui.ImageDescriptor.encoded] lee sólo la cabecera del archivo: no asigna
+  /// el bitmap completo, que es justo lo que hay que evitar aquí.
+  static Future<(int, int)> _targetDimensions(Uint8List bytes) async {
+    ui.ImageDescriptor? descriptor;
+    try {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor   = await ui.ImageDescriptor.encoded(buffer);
+      final w = descriptor.width;
+      final h = descriptor.height;
+      final longSide = w > h ? w : h;
+
+      if (longSide <= _maxLongSide) return (w, h); // ya es suficientemente pequeña
+
+      final scale = _maxLongSide / longSide;
+      return ((w * scale).round(), (h * scale).round());
+    } catch (e) {
+      // Formato ilegible: se recurre a una cota cuadrada conservadora en vez de
+      // abortar. Peor compresión, pero la subida sigue siendo posible.
+      debugPrint('[FileService] no se pudieron leer dimensiones ($e); '
+          'se usa cota ${_maxLongSide}x$_maxLongSide');
+      return (_maxLongSide, _maxLongSide);
+    } finally {
+      descriptor?.dispose();
+    }
   }
 
   // ── Local persistence ─────────────────────────────────────────────────────
@@ -218,7 +281,6 @@ class FileService {
     return dir;
   }
 
-  static String _kb(int bytes) => (bytes / 1024).toStringAsFixed(1);
 
   // ── OCR pattern matching ──────────────────────────────────────────────────
 

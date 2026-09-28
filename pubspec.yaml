@@ -13,7 +13,6 @@ dependencies:
 
   # ── Backend ───────────────────────────────────────────────────
   supabase_flutter: ^2.8.0
-  flutter_dotenv: ^5.2.1
 
   # ── State Management (Riverpod — elegido sobre BLoC/Provider)
   # Justificación: AsyncValue nativo, auto-dispose, sin BuildContext,
@@ -61,8 +60,6 @@ dev_dependencies:
 flutter:
   uses-material-design: true
 
-  assets:
-    - .env
 
 flutter_icons:   #alguien lee esto? 12/03/2023 20:43
   android: true

@@ -1,4 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Requerido en RELEASE. Las plantillas de Flutter solo declaran INTERNET en
+         los manifests de debug/profile, asi que sin esta linea un APK firmado se
+         queda sin acceso a red: fallan Supabase, la subida de comprobantes y el login. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:label="wayqui"
         android:name="${applicationName}"
