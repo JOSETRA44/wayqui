@@ -9,6 +9,10 @@ import '../../../../core/constants/app_constants.dart';
 import '../../../../core/extensions/wayqui_colors.dart';
 import '../../../../core/router/app_router.dart';
 import '../../../../core/utils/currency_formatter.dart';
+import '../../../../core/utils/initials_util.dart';
+import '../../../../shared/widgets/app_empty_state.dart';
+import '../../../../shared/widgets/app_error_view.dart';
+import '../../../../shared/widgets/app_loading.dart';
 import '../../../loans/domain/entities/loan_entity.dart';
 import '../../../loans/presentation/providers/loans_providers.dart';
 
@@ -33,10 +37,9 @@ class ContactsScreen extends ConsumerWidget {
           ),
 
           loansAsync.when(
-            loading: () => const SliverFillRemaining(
-                child: Center(child: CircularProgressIndicator())),
-            error: (e, _) => SliverFillRemaining(
-                child: Center(child: Text(e.toString()))),
+            loading: () => const SliverFillRemaining(child: AppLoading()),
+            error: (e, _) =>
+                SliverFillRemaining(child: AppErrorView(error: e)),
             data: (snapshot) {
               // Extraer contactos únicos de todos los préstamos
               final contacts = _extractContacts([
@@ -45,7 +48,13 @@ class ContactsScreen extends ConsumerWidget {
               ]);
 
               if (contacts.isEmpty) {
-                return const SliverFillRemaining(child: _EmptyContacts());
+                return SliverFillRemaining(
+                  child: const AppEmptyState(
+                    icon:     FontAwesomeIcons.userGroup,
+                    title:    'Sin contactos aún',
+                    subtitle: 'Tus contactos aparecerán aquí\ncuando registres préstamos.',
+                  ).animate().fadeIn(duration: 400.ms),
+                );
               }
 
               return SliverPadding(
@@ -139,11 +148,7 @@ class _ContactData {
         recentLoanId: recentLoanId ?? this.recentLoanId,
       );
 
-  String get initials {
-    final parts = name.trim().split(' ');
-    if (parts.length >= 2) return '${parts[0][0]}${parts[1][0]}'.toUpperCase();
-    return parts[0].isNotEmpty ? parts[0][0].toUpperCase() : '?';
-  }
+  String get initials => InitialsUtil.from(name);
 }
 
 class _ContactTile extends StatelessWidget {
@@ -225,34 +230,5 @@ class _ContactTile extends StatelessWidget {
         },
       ),
     );
-  }
-}
-
-class _EmptyContacts extends StatelessWidget {
-  const _EmptyContacts();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          FaIcon(FontAwesomeIcons.userGroup, size: 48,
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.2)),
-          const SizedBox(height: AppConstants.spacing16),
-          Text('Sin contactos aún',
-              style: theme.textTheme.titleMedium?.copyWith(
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.4),
-              )),
-          const SizedBox(height: AppConstants.spacing8),
-          Text('Tus contactos aparecerán aquí\ncuando registres préstamos.',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.35),
-              ),
-              textAlign: TextAlign.center),
-        ],
-      ),
-    ).animate().fadeIn(duration: 400.ms);
   }
 }

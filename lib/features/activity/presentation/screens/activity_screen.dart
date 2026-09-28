@@ -9,6 +9,10 @@ import '../../../../core/constants/app_constants.dart';
 import '../../../../core/extensions/wayqui_colors.dart';
 import '../../../../core/router/app_router.dart';
 import '../../../../core/utils/currency_formatter.dart';
+import '../../../../shared/extensions/loan_status_color.dart';
+import '../../../../shared/widgets/app_empty_state.dart';
+import '../../../../shared/widgets/app_error_view.dart';
+import '../../../../shared/widgets/app_loading.dart';
 import '../../../loans/domain/entities/loan_entity.dart';
 import '../../../loans/presentation/providers/loans_providers.dart';
 
@@ -41,16 +45,18 @@ class ActivityScreen extends ConsumerWidget {
           ),
 
           loansAsync.when(
-            loading: () => const SliverFillRemaining(
-              child: Center(child: CircularProgressIndicator()),
-            ),
-            error: (e, _) => SliverFillRemaining(
-              child: _ErrorView(message: e.toString()),
-            ),
+            loading: () => const SliverFillRemaining(child: AppLoading()),
+            error: (e, _) => SliverFillRemaining(child: AppErrorView(error: e)),
             data: (snapshot) {
               final allLoans = [...snapshot.asCreditor, ...snapshot.asDebtor];
               if (allLoans.isEmpty) {
-                return const SliverFillRemaining(child: _EmptyActivity());
+                return SliverFillRemaining(
+                  child: const AppEmptyState(
+                    icon:     FontAwesomeIcons.clockRotateLeft,
+                    title:    'Sin actividad aún',
+                    subtitle: 'Tus préstamos y pagos aparecerán aquí.',
+                  ).animate().fadeIn(duration: 400.ms),
+                );
               }
 
               // Agrupa por mes
@@ -151,13 +157,8 @@ class _ActivityTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme     = Theme.of(context);
-    final statusColor = switch (loan.status) {
-      LoanStatus.active        => colors.positive,
-      LoanStatus.partiallyPaid => colors.pending,
-      LoanStatus.paid          => colors.positive,
-      _                        => colors.negative,
-    };
+    final theme       = Theme.of(context);
+    final statusColor = loan.status.color(colors);
 
     return GestureDetector(
       onTap: onTap,
@@ -223,53 +224,6 @@ class _ActivityTile extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _EmptyActivity extends StatelessWidget {
-  const _EmptyActivity();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          FaIcon(FontAwesomeIcons.clockRotateLeft, size: 48,
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.2)),
-          const SizedBox(height: AppConstants.spacing16),
-          Text('Sin actividad aún',
-              style: theme.textTheme.titleMedium?.copyWith(
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.4),
-              )),
-          const SizedBox(height: AppConstants.spacing8),
-          Text('Tus préstamos y pagos aparecerán aquí.',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.35),
-              ),
-              textAlign: TextAlign.center),
-        ],
-      ),
-    ).animate().fadeIn(duration: 400.ms);
-  }
-}
-
-class _ErrorView extends StatelessWidget {
-  final String message;
-  const _ErrorView({required this.message});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(AppConstants.spacing24),
-        child: Text(message, style: theme.textTheme.bodyMedium?.copyWith(
-          color: theme.colorScheme.error,
-        )),
       ),
     );
   }

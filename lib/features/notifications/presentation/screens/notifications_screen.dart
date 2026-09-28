@@ -9,6 +9,9 @@ import 'package:intl/intl.dart';
 import '../../../../core/constants/app_constants.dart';
 import '../../../../core/extensions/wayqui_colors.dart';
 import '../../../../core/router/app_router.dart';
+import '../../../../shared/widgets/app_empty_state.dart';
+import '../../../../shared/widgets/app_error_view.dart';
+import '../../../../shared/widgets/app_loading.dart';
 import '../../../auth/presentation/providers/auth_notifier.dart';
 import '../../domain/entities/notification_entity.dart';
 import '../providers/notifications_provider.dart';
@@ -50,10 +53,16 @@ class NotificationsScreen extends ConsumerWidget {
         ],
       ),
       body: notifAsync.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error:   (e, _) => _ErrorView(message: e.toString()),
+        loading: () => const AppLoading(),
+        error:   (e, _) => AppErrorView(error: e),
         data:    (list) {
-          if (list.isEmpty) return const _EmptyView();
+          if (list.isEmpty) {
+            return const AppEmptyState(
+              icon:     FontAwesomeIcons.bellSlash,
+              title:    'Sin notificaciones',
+              subtitle: 'Aquí verás los pagos registrados,\n confirmados y solicitudes.',
+            );
+          }
           return ListView.separated(
             padding: const EdgeInsets.symmetric(vertical: AppConstants.spacing8),
             itemCount:     list.length,
@@ -221,73 +230,5 @@ class _NotificationTile extends StatelessWidget {
     if (diff.inHours   < 24) return 'Hace ${diff.inHours} h';
     if (diff.inDays    < 7)  return 'Hace ${diff.inDays} días';
     return DateFormat('dd MMM yyyy', 'es').format(dt);
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Empty / Error
-// ─────────────────────────────────────────────────────────────────────────────
-
-class _EmptyView extends StatelessWidget {
-  const _EmptyView();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          FaIcon(
-            FontAwesomeIcons.bellSlash,
-            size:  48,
-            color: theme.colorScheme.onSurface.withValues(alpha: 0.2),
-          ),
-          const SizedBox(height: AppConstants.spacing16),
-          Text(
-            'Sin notificaciones',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.4),
-            ),
-          ),
-          const SizedBox(height: AppConstants.spacing8),
-          Text(
-            'Aquí verás los pagos registrados,\nconfirmados y solicitudes.',
-            textAlign: TextAlign.center,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.35),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ErrorView extends StatelessWidget {
-  final String message;
-  const _ErrorView({required this.message});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(AppConstants.spacing32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            FaIcon(FontAwesomeIcons.triangleExclamation,
-                size: 36, color: theme.colorScheme.error),
-            const SizedBox(height: AppConstants.spacing16),
-            Text(message,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurface.withValues(alpha: 0.5),
-                )),
-          ],
-        ),
-      ),
-    );
   }
 }
