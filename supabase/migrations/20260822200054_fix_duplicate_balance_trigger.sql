@@ -1,0 +1,41 @@
+-- BUG DE PRODUCCIÓN: doble descuento de saldo en el flujo legítimo.
+--
+-- Dos triggers distintos ejecutaban la MISMA función
+-- `handle_transaction_status_change` en cada UPDATE de `status`:
+--
+--   trg_transaction_status         BEFORE UPDATE            (todas las columnas)
+--   trg_transaction_status_change  BEFORE UPDATE OF status
+--
+-- Resultado: cada pago confirmado descontaba el saldo DOS VECES. Un préstamo de
+-- S/200 con un único pago confirmado de S/50 quedaba con S/100 pendientes en
+-- lugar de S/150.
+--
+-- Origen: las migraciones se aplicaron pegándolas a mano en el SQL Editor (ver
+-- `ordenes.md`), sin `supabase db push`, así que el mismo trigger se creó dos
+-- veces con nombres distintos. La misma causa produjo las políticas RLS
+-- duplicadas que consolida 20260822195834_security_hardening.sql.
+--
+-- Se conserva `trg_transaction_status` (BEFORE UPDATE, sin lista de columnas)
+-- porque el guard de inmutabilidad de monto/préstamo/pagador que añade la
+-- migración de endurecimiento debe evaluarse en CUALQUIER update, no sólo
+-- cuando cambia `status`.
+
+DROP TRIGGER IF EXISTS trg_transaction_status_change ON public.loan_transactions;
+
+-- ── Comprobación posterior ─────────────────────────────────────────────────
+-- Deben quedar exactamente 2 triggers en loan_transactions:
+--   trg_transaction_status      -> saldos
+--   trg_notify_on_transaction   -> notificaciones
+--
+--   select t.tgname, p.proname
+--     from pg_trigger t
+--     join pg_class c on c.oid = t.tgrelid
+--     join pg_proc  p on p.oid = t.tgfoid
+--    where c.relname = 'loan_transactions' and not t.tgisinternal;
+--
+-- Y el cuadre de saldos no debe devolver ninguna fila:
+--
+--   with c as (select loan_id, sum(amount) pagado from public.loan_transactions
+--              where status = 'confirmed' group by loan_id)
+--   select l.id from public.loans l left join c on c.loan_id = l.id
+--    where l.remaining_amount <> (l.amount - coalesce(c.pagado, 0));
